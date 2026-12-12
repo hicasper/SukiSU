@@ -470,6 +470,10 @@ jobs:
               -e "s/target_link_libraries(kernelsu /target_link_libraries($CORE_LIB /" \
               -e "s/loadLibrary(\"kernelsu\")/loadLibrary(\"$CORE_LIB\")/g" \
               {} +
+          # versionName := versionCode (upstream derives it from git tags,
+          # which a main-only fork does not carry, hence "dev").
+          sed -i 's/extra\["managerVersionName"\] = getVersionName()/extra["managerVersionName"] = getVersionCode().toString()/' build.gradle.kts
+          grep -n 'managerVersionName' build.gradle.kts
           # No riscv64 support in this build: drop the ABI entirely.
           sed -i 's/, "riscv64"//' app/build.gradle.kts
           grep -n 'abiFilters' app/build.gradle.kts
@@ -501,7 +505,7 @@ jobs:
         working-directory: manager
         run: |
           set -eux
-          ./gradlew --build-cache assembleRelease -PKSU_PACKAGE_NAME="$PACKAGE_NAME"
+          ./gradlew --build-cache assembleRelease -PKSU_PACKAGE_NAME="$PACKAGE_NAME" -PKSU_NAME=Suki
       - name: Repack with ksud and resign
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE }}
@@ -518,18 +522,11 @@ jobs:
           echo "$KEYSTORE_B64" | base64 -d > key.jks
           APK=$(find manager/app/build/outputs/apk/release -name '*.apk' | head -n 1)
           test -n "$APK"
-          # Name from the APK itself: versionName is the nearest v* tag
-          # (upstream getVersionName), versionCode is commit-count based.
-          # No tag reachable -> versionName is "dev", fall back to run number.
+          # Name from the APK itself; versionName == versionCode here.
           BADGING=$(aapt2 dump badging "$APK" | head -n 1)
-          VNAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
           VCODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
           SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
-          if [ -n "$VNAME" ] && [ "$VNAME" != "dev" ]; then
-            APK_STEM="SukiSU_Nova_${VNAME}_${VCODE}-${SHORT_SHA}"
-          else
-            APK_STEM="SukiSU_Nova_${VCODE}-${SHORT_SHA}-b${GITHUB_RUN_NUMBER}"
-          fi
+          APK_STEM="Suki_${VCODE}-${SHORT_SHA}"
           echo "APK_STEM=$APK_STEM" >> "$GITHUB_ENV"
           python3 repack_apk.py repack \
             -b release -t release \
@@ -547,6 +544,7 @@ jobs:
           APK="dist/$APK_STEM.apk"
           aapt2 dump badging "$APK" | head -n 3
           aapt2 dump badging "$APK" | grep -q "package: name='$PACKAGE_NAME'"
+          aapt2 dump badging "$APK" | grep -q "application-label:'Suki'"
           apksigner verify --print-certs "$APK"
           # No stock library names left, randomized ksud present per arch.
           unzip -l "$APK" | grep 'lib/'
