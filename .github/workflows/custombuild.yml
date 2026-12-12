@@ -2,10 +2,10 @@
 #
 # Place at: .github/workflows/custom-build.yml
 # Required repository secrets:
-#   KEYSTORE           base64 of CommunityKey.jks  (base64 -w0 CommunityKey.jks)
-#   KEY_ALIAS          communitykey
-#   KEYSTORE_PASSWORD  CommunityKey
-#   KEY_PASSWORD       CommunityKey
+#   KEYSTORE           base64 of Key.jks  (base64 -w0 Key.jks)
+#   KEY_ALIAS
+#   KEYSTORE_PASSWORD
+#   KEY_PASSWORD
 # Optional repository variable:
 #   KSU_PACKAGE_NAME   defaults to com.suki.mgr (the dispatch input wins)
 #
@@ -502,7 +502,7 @@ jobs:
         run: |
           set -eux
           ./gradlew --build-cache assembleRelease -PKSU_PACKAGE_NAME="$PACKAGE_NAME"
-      - name: Repack with all-arch ksud and resign
+      - name: Repack with ksud and resign
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -518,12 +518,25 @@ jobs:
           echo "$KEYSTORE_B64" | base64 -d > key.jks
           APK=$(find manager/app/build/outputs/apk/release -name '*.apk' | head -n 1)
           test -n "$APK"
+          # Name from the APK itself: versionName is the nearest v* tag
+          # (upstream getVersionName), versionCode is commit-count based.
+          # No tag reachable -> versionName is "dev", fall back to run number.
+          BADGING=$(aapt2 dump badging "$APK" | head -n 1)
+          VNAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          VCODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
+          SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
+          if [ -n "$VNAME" ] && [ "$VNAME" != "dev" ]; then
+            APK_STEM="SukiSU_Nova_${VNAME}_${VCODE}-${SHORT_SHA}"
+          else
+            APK_STEM="SukiSU_Nova_${VCODE}-${SHORT_SHA}-b${GITHUB_RUN_NUMBER}"
+          fi
+          echo "APK_STEM=$APK_STEM" >> "$GITHUB_ENV"
           python3 repack_apk.py repack \
             -b release -t release \
             -a arm64-v8a -a armeabi-v7a -a x86_64 \
             -K key.jks -A "$KEY_ALIAS" \
             -P "$KEYSTORE_PASSWORD" -S "$KEY_PASSWORD" \
-            --strip --output-name "SukiSU_Nova_custom"
+            --strip --output-name "$APK_STEM"
           rm -f key.jks manager/key.jks
           ls -la dist/
       - name: Verify APK identity
@@ -531,7 +544,7 @@ jobs:
           EXPECTED_HASH: ${{ needs.identity.outputs.expected_hash }}
         run: |
           set -eux
-          APK=dist/SukiSU_Nova_custom.apk
+          APK="dist/$APK_STEM.apk"
           aapt2 dump badging "$APK" | head -n 3
           aapt2 dump badging "$APK" | grep -q "package: name='$PACKAGE_NAME'"
           apksigner verify --print-certs "$APK"
@@ -557,10 +570,11 @@ jobs:
           print(f"ksud entry ok: {len(data)} bytes, PIE, late-load present")
           PY
           echo "expected cert sha256: $EXPECTED_HASH"
-      - uses: actions/upload-artifact@v4
+      # Single file, archive: false uploads the APK itself, no zip wrapper.
+      - uses: actions/upload-artifact@v7
         with:
-          name: Manager-custom
-          path: dist/*.apk
+          path: dist/${{ env.APK_STEM }}.apk
+          archive: false
       - name: Publish release
         if: inputs.create_release
         env:
@@ -569,5 +583,5 @@ jobs:
           set -eux
           gh release create "${{ inputs.release_tag }}" dist/*.apk \
             --title "${{ inputs.release_tag }}" \
-            --notes "Custom build: package $PACKAGE_NAME, ksud lib $KSUD_LIB" \
+            --notes "Package $PACKAGE_NAME, ksud lib $KSUD_LIB, commit $GITHUB_SHA" \
           || gh release upload "${{ inputs.release_tag }}" dist/*.apk --clobber
