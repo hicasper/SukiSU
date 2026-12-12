@@ -1,0 +1,587 @@
+# Custom full-chain build for a GitHub fork of SukiSU-Nova.
+#
+# Place at: .github/workflows/custom-build.yml
+# Required repository secrets:
+#   KEYSTORE           base64 of CommunityKey.jks  (base64 -w0 CommunityKey.jks)
+#   KEY_ALIAS          communitykey
+#   KEYSTORE_PASSWORD  CommunityKey
+#   KEY_PASSWORD       CommunityKey
+# Optional repository variable:
+#   KSU_PACKAGE_NAME   defaults to com.suki.mgr (the dispatch input wins)
+#
+# Identity is propagated to every stage, nothing is hard-coded in source:
+#   LKM     KSU_PACKAGE_NAME / KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH (from cert)
+#   ksud    KSU_PACKAGE_NAME env
+#   manager -PKSU_PACKAGE_NAME + signing secrets
+# The ksud/core native library names are randomized per build (DirtyFrag
+# finds the renamed ksud by PIE + "late-load" scan); component class names
+# are NOT randomized, so ksud late-load can still start
+# <package>/com.sukisu.nova.ui.MainActivity.
+
+name: Custom Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: 'Manager package name (empty = vars.KSU_PACKAGE_NAME or com.suki.mgr)'
+        required: false
+        default: ''
+        type: string
+      create_release:
+        description: 'Also publish a GitHub release with the APK'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Release tag (only when create_release is on)'
+        required: false
+        default: 'custom-v1'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_NAME: ${{ inputs.package_name || vars.KSU_PACKAGE_NAME || 'com.suki.mgr' }}
+  NDK_VERSION: 29.0.14206865
+  NDK_ZYGISK_VERSION: 27.2.12479018
+  RUST_NIGHTLY: nightly-2026-09-23
+
+jobs:
+  # ---------------------------------------------------------------- identity
+  identity:
+    runs-on: ubuntu-24.04
+    outputs:
+      expected_size: ${{ steps.cert.outputs.expected_size }}
+      expected_hash: ${{ steps.cert.outputs.expected_hash }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Derive expected cert size/hash from the keystore
+        id: cert
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -eux
+          test -n "$KEYSTORE_B64"
+          echo "$KEYSTORE_B64" | base64 -d > key.jks
+          keytool -exportcert -alias "$KEY_ALIAS" -keystore key.jks \
+            -storepass "$KEYSTORE_PASSWORD" -file cert.der
+          SIZE_DEC=$(stat -c%s cert.der)
+          echo "expected_size=$(printf '0x%04x' "$SIZE_DEC")" >> "$GITHUB_OUTPUT"
+          echo "expected_hash=$(sha256sum cert.der | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "package=$PACKAGE_NAME cert_size=$SIZE_DEC"
+          rm -f key.jks cert.der
+      - name: Version code
+        id: version
+        run: |
+          set -eux
+          COUNT=$(git rev-list --count HEAD)
+          echo "version_code=$((30000 + COUNT + 996))" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------- LKM
+  lkm:
+    needs: identity
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    env:
+      KMI: ${{ matrix.kmi }}
+      EXPECTED_SIZE: ${{ needs.identity.outputs.expected_size }}
+      EXPECTED_HASH: ${{ needs.identity.outputs.expected_hash }}
+      VERSION_CODE: ${{ needs.identity.outputs.version_code }}
+    steps:
+      # Manual clone, same pattern upstream uses inside this container
+      # (ddk-lkm.yml): the DDK image ships git, so this avoids depending
+      # on actions/checkout working inside the container at all.
+      - name: Checkout source code
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          # Token must not appear in the trace.
+          set +x
+          git -c "http.https://github.com/.extraHeader=Authorization: Bearer ${TOKEN}" \
+            fetch -q --depth 1 origin "${GITHUB_SHA}"
+          set -x
+          git checkout -q FETCH_HEAD
+      - name: Build kernelsu.ko (arm64)
+        run: |
+          set -eux
+          cd kernel
+          make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            KSU_PACKAGE_NAME="$PACKAGE_NAME" \
+            KSU_EXPECTED_SIZE="$EXPECTED_SIZE" \
+            KSU_EXPECTED_HASH="$EXPECTED_HASH" \
+            KSU_VERSION="$VERSION_CODE"
+          mkdir -p ../out/aarch64
+          cp kernelsu.ko "../out/aarch64/${KMI}_kernelsu.ko"
+          llvm-strip -d "../out/aarch64/${KMI}_kernelsu.ko" || true
+      - name: Build kernelsu.ko (x86_64)
+        run: |
+          set -eux
+          cd kernel
+          make clean
+          mkdir -p /opt/ddk/kdir-x64
+          unset ARCH CROSS_COMPILE || true
+          export ARCH=x86_64
+          pushd "/opt/ddk/src/${KMI}"
+          export KDIR="/opt/ddk/kdir-x64/${KMI}"
+          MODPOST=scripts/mod/modpost.c
+          sed -i -E 's/^([[:space:]]*)check_exports\(mod\);/\1\/\/ check_exports(mod);/' "$MODPOST"
+          sed -i -E 's/^([[:space:]]*)s->module = exp->module;/\1\/\/ s->module = exp->module;/' "$MODPOST"
+          sed -i 's/^static void check_exports(/static void __attribute__((unused)) check_exports(/' "$MODPOST"
+          sed -i 's/__version_ext_names\\") =\\n/__version_ext_names\\") = \\"\\"\\n/' "$MODPOST"
+          make O="$KDIR" gki_defconfig
+          scripts/config --file "$KDIR/.config" -d LTO_CLANG -e LTO_NONE \
+            -d LTO_CLANG_THIN -d LTO_CLANG_FULL -d THINLTO
+          if [ "$KMI" = "android16-6.12" ] || [ "$KMI" = "android17-6.18" ]; then
+            scripts/config --file "$KDIR/.config" -e CONFIG_CFI_ICALL_NORMALIZE_INTEGERS
+          fi
+          make O="$KDIR" modules_prepare
+          make O="$KDIR" security/selinux/built-in.a
+          popd
+          MDIR="$(realpath .)"
+          if [ "$KMI" = "android17-6.18" ]; then
+            make -C "$KDIR" M="$MDIR" MO="$MDIR" modules \
+              CONFIG_KSU=m CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y \
+              KSU_PACKAGE_NAME="$PACKAGE_NAME" \
+              KSU_EXPECTED_SIZE="$EXPECTED_SIZE" \
+              KSU_EXPECTED_HASH="$EXPECTED_HASH" \
+              KSU_VERSION="$VERSION_CODE"
+          else
+            make -C "$KDIR" M="$MDIR" src="$MDIR" modules \
+              CONFIG_KSU=m CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y \
+              KSU_PACKAGE_NAME="$PACKAGE_NAME" \
+              KSU_EXPECTED_SIZE="$EXPECTED_SIZE" \
+              KSU_EXPECTED_HASH="$EXPECTED_HASH" \
+              KSU_VERSION="$VERSION_CODE"
+          fi
+          mkdir -p ../out/x86_64
+          cp kernelsu.ko "../out/x86_64/${KMI}_kernelsu.ko"
+          llvm-strip -d "../out/x86_64/${KMI}_kernelsu.ko" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/
+
+  # ----------------------------------------------------------------- ksuinit
+  ksuinit:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-linux-android,    arch: aarch64, api: '26', builtins: aarch64, toolchain: stable }
+          - { target: armv7-linux-androideabi,  arch: arm,     api: '26', builtins: arm,     toolchain: stable }
+          - { target: x86_64-linux-android,     arch: x86_64,  api: '26', builtins: x86_64,  toolchain: stable }
+          - { target: riscv64-linux-android,    arch: riscv64, api: '35', builtins: riscv64, toolchain: nightly-2026-09-23 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n 1
+      - name: Install NDK
+        run: |
+          set -eux
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+          components: rust-src
+      # Registry/git only, never target/: ksud embeds LKM/Zygisk payloads
+      # from disk, a restored target/ could re-embed stale payloads.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Build ksuinit
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh "${{ matrix.target }}" "${{ matrix.api }}"
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-${{ matrix.builtins }}-android.a"
+          test -f "$BUILTINS"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
+          if [ "${{ matrix.arch }}" = "riscv64" ]; then
+            cargo +"$RUST_NIGHTLY" build --config .github/riscv64-cargo.toml \
+              -Z build-std=std,panic_abort --package ksuinit \
+              --target="${{ matrix.target }}" --release
+          else
+            cargo build --package ksuinit --target="${{ matrix.target }}" --release
+          fi
+          mkdir -p "out/${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/ksuinit" "out/${{ matrix.arch }}/ksuinit"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ksuinit-${{ matrix.arch }}
+          path: out/
+
+  # ------------------------------------------------------------- BuiltZygisk
+  builtzygisk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch BuiltZygisk submodule from GitHub
+        # .gitmodules points at the zako mirror, which requires auth.
+        # The pinned commit exists in SukiSU-Nova/BuiltZygisk on GitHub,
+        # and its nested submodules already use github.com URLs.
+        run: |
+          set -eux
+          git submodule set-url external/BuiltZygisk "https://github.com/SukiSU-Nova/BuiltZygisk.git"
+          git submodule sync -- external/BuiltZygisk
+          git submodule update --init external/BuiltZygisk
+          cd external/BuiltZygisk
+          git submodule update --init
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n 1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK packages
+        run: |
+          set -eux
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;37.0.0" \
+            "ndk;$NDK_ZYGISK_VERSION" "cmake;4.1.2" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_ZYGISK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-23
+          components: rust-src
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,riscv64-linux-android
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+          key: cargo-zygisk-${{ runner.os }}-${{ hashFiles('external/BuiltZygisk/**/Cargo.lock') }}
+          restore-keys: cargo-zygisk-${{ runner.os }}-
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build BuiltZygisk
+        working-directory: external/BuiltZygisk
+        env:
+          RUSTUP_TOOLCHAIN: nightly-2026-09-23
+        run: |
+          set -eux
+          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
+          "$GRADLE" --build-cache zipRelease \
+            -Porg.gradle.parallel=true -Dorg.gradle.jvmargs=-Xmx2048m
+      - name: Organize payloads
+        working-directory: external/BuiltZygisk
+        run: |
+          set -eux
+          zip="$(find module/build/outputs/release -type f -name 'NyaZygisk-v*-release.zip' | head -n 1)"
+          test -n "$zip"
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -q "$zip" -d extracted
+          out="${GITHUB_WORKSPACE}/builtzygisk"
+          for arch in aarch64 arm x86_64 riscv64; do
+            mkdir -p "$out/$arch"
+            cp module/src/sepolicy.rule "$out/$arch/zygisk-sepolicy.rule"
+            cp extracted/module.prop "$out/$arch/zygisk-module.prop"
+          done
+          copy() { [ -f "extracted/$1" ] || return 0; cp "extracted/$1" "$out/$2/$3"; }
+          copy bin/arm64-v8a/zygiskd            aarch64 zygiskd
+          copy lib/arm64-v8a/libzygisk_ptrace.so aarch64 zygisk-ptrace
+          copy lib/arm64-v8a/libzygisk.so        aarch64 libzygisk.so
+          copy lib/armeabi-v7a/libzygisk.so      aarch64 libzygisk32.so
+          copy bin/armeabi-v7a/zygiskd           arm zygiskd
+          copy lib/armeabi-v7a/libzygisk_ptrace.so arm zygisk-ptrace
+          copy lib/armeabi-v7a/libzygisk.so        arm libzygisk.so
+          copy bin/x86_64/zygiskd                x86_64 zygiskd
+          copy lib/x86_64/libzygisk_ptrace.so    x86_64 zygisk-ptrace
+          copy lib/x86_64/libzygisk.so           x86_64 libzygisk.so
+          copy lib/x86/libzygisk.so              x86_64 libzygisk32.so
+          copy bin/riscv64/zygiskd               riscv64 zygiskd
+          copy lib/riscv64/libzygisk_ptrace.so   riscv64 zygisk-ptrace
+          copy lib/riscv64/libzygisk.so          riscv64 libzygisk.so
+          for arch in aarch64 arm x86_64 riscv64; do test -f "$out/$arch/zygiskd"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: builtzygisk
+          path: builtzygisk/
+
+  # -------------------------------------------------------------------- ksud
+  ksud:
+    needs: [identity, lkm, ksuinit, builtzygisk]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-linux-android,    api: '26', toolchain: stable }
+          - { target: armv7-linux-androideabi,  api: '26', toolchain: stable }
+          - { target: x86_64-linux-android,     api: '26', toolchain: stable }
+          - { target: riscv64-linux-android,    api: '35', toolchain: nightly-2026-09-23 }
+    env:
+      KSU_PACKAGE_NAME: ${{ inputs.package_name || vars.KSU_PACKAGE_NAME || 'com.suki.mgr' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: artifacts/lkm
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ksuinit-*
+          path: artifacts/ksuinit
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: builtzygisk
+          path: artifacts/builtzygisk
+      - name: Pack LKM / ksuinit / BuiltZygisk into ksud assets
+        run: |
+          set -eux
+          cp artifacts/lkm/aarch64/*_kernelsu.ko userspace/ksud/bin/aarch64/
+          cp artifacts/lkm/x86_64/*_kernelsu.ko  userspace/ksud/bin/x86_64/
+          for arch in aarch64 arm x86_64 riscv64; do
+            cp "artifacts/ksuinit/$arch/ksuinit" "userspace/ksud/bin/$arch/"
+            cp -rf "artifacts/builtzygisk/$arch"/. "userspace/ksud/bin/$arch/"
+            echo "packed $arch: $(ls "userspace/ksud/bin/$arch" | tr '\n' ' ')"
+          done
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n 1
+      - name: Install NDK and libclang (bindgen)
+        run: |
+          set -eux
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libclang-dev >/dev/null
+          echo "LIBCLANG_PATH=$(llvm-config --libdir 2>/dev/null || ls -d /usr/lib/llvm-*/lib | head -n 1)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+          components: rust-src
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Build ksud
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh "${{ matrix.target }}" "${{ matrix.api }}"
+          if [ "${{ matrix.target }}" = "riscv64-linux-android" ]; then
+            BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-riscv64-android.a"
+            test -f "$BUILTINS"
+            cargo +"$RUST_NIGHTLY" build --config .github/riscv64-cargo.toml \
+              -Z build-std=std,panic_abort --target "${{ matrix.target }}" --release \
+              --manifest-path ./userspace/ksud/Cargo.toml
+          else
+            cargo build --target "${{ matrix.target }}" --release \
+              --manifest-path ./userspace/ksud/Cargo.toml
+          fi
+          mkdir -p "out/${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/ksud" "out/${{ matrix.target }}/ksud"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ksud-${{ matrix.target }}
+          path: out/
+
+  # ----------------------------------------------------------------- manager
+  manager:
+    needs: [identity, ksud]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ksud-*
+          path: artifacts
+          merge-multiple: true
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n 1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK packages
+        run: |
+          set -eux
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;37.0.0" \
+            "ndk;$NDK_VERSION" "cmake;3.31.6" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "$ANDROID_SDK_ROOT/build-tools/37.0.0" >> "$GITHUB_PATH"
+      - name: Randomize native library names (keep component class names)
+        working-directory: manager
+        run: |
+          set -eux
+          rand_alpha() { openssl rand -base64 48 | tr -dc 'a-z' | cut -c1-"$1"; }
+          KSUD_LIB="lib$(rand_alpha 10).so"
+          CORE_LIB="$(rand_alpha 11)"
+          echo "KSUD_LIB=$KSUD_LIB" >> "$GITHUB_ENV"
+          echo "CORE_LIB=$CORE_LIB" >> "$GITHUB_ENV"
+          # Only the two library identities. MainActivity and the other
+          # component class names stay, so ksud late-load can start
+          # $PACKAGE_NAME/com.sukisu.nova.ui.MainActivity.
+          find app/src/main -type f \
+            \( -name '*.kt' -o -name '*.java' -o -name '*.xml' \
+               -o -name '*.cc' -o -name 'CMakeLists.txt' \) \
+            -exec sed -i \
+              -e "s/\"libksud\.so\"/\"$KSUD_LIB\"/g" \
+              -e "s/project(\"kernelsu\")/project(\"$CORE_LIB\")/" \
+              -e "s/add_library(kernelsu/add_library($CORE_LIB/" \
+              -e "s/target_include_directories(kernelsu /target_include_directories($CORE_LIB /" \
+              -e "s/target_link_libraries(kernelsu /target_link_libraries($CORE_LIB /" \
+              -e "s/loadLibrary(\"kernelsu\")/loadLibrary(\"$CORE_LIB\")/g" \
+              {} +
+          mkdir -p app/src/main/jniLibs/arm64-v8a \
+                   app/src/main/jniLibs/armeabi-v7a \
+                   app/src/main/jniLibs/x86_64
+          cp -f ../artifacts/aarch64-linux-android/ksud  "app/src/main/jniLibs/arm64-v8a/$KSUD_LIB"
+          cp -f ../artifacts/armv7-linux-androideabi/ksud "app/src/main/jniLibs/armeabi-v7a/$KSUD_LIB"
+          cp -f ../artifacts/x86_64-linux-android/ksud   "app/src/main/jniLibs/x86_64/$KSUD_LIB"
+          echo "Packaged identity: $KSUD_LIB, lib$CORE_LIB.so, package $PACKAGE_NAME"
+      - name: Write signing key
+        working-directory: manager
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eu
+          test -n "$KEYSTORE_B64"
+          echo "$KEYSTORE_B64" | base64 -d > key.jks
+          {
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> gradle.properties
+      - name: Build manager APK
+        working-directory: manager
+        run: |
+          set -eux
+          ./gradlew --build-cache assembleRelease -PKSU_PACKAGE_NAME="$PACKAGE_NAME"
+      - name: Repack with all-arch ksud and resign
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eu
+          for t in aarch64-linux-android armv7-linux-androideabi \
+                   x86_64-linux-android riscv64-linux-android; do
+            mkdir -p "target/$t/release"
+            cp -f "artifacts/$t/ksud" "target/$t/release/ksud"
+          done
+          echo "$KEYSTORE_B64" | base64 -d > key.jks
+          APK=$(find manager/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          test -n "$APK"
+          python3 repack_apk.py repack \
+            -b release -t release \
+            -a arm64-v8a -a armeabi-v7a -a x86_64 -a riscv64 \
+            -K key.jks -A "$KEY_ALIAS" \
+            -P "$KEYSTORE_PASSWORD" -S "$KEY_PASSWORD" \
+            --strip --output-name "SukiSU_Nova_custom"
+          rm -f key.jks manager/key.jks
+          ls -la dist/
+      - name: Verify APK identity
+        env:
+          EXPECTED_HASH: ${{ needs.identity.outputs.expected_hash }}
+        run: |
+          set -eux
+          APK=dist/SukiSU_Nova_custom.apk
+          aapt2 dump badging "$APK" | head -n 3
+          aapt2 dump badging "$APK" | grep -q "package: name='$PACKAGE_NAME'"
+          apksigner verify --print-certs "$APK"
+          # No stock library names left, randomized ksud present per arch.
+          unzip -l "$APK" | grep 'lib/'
+          ! unzip -l "$APK" | grep -q 'libksud\.so'
+          ! unzip -l "$APK" | grep -q 'libkernelsu\.so'
+          for arch in arm64-v8a armeabi-v7a x86_64 riscv64; do
+            unzip -l "$APK" | grep -q "lib/$arch/$KSUD_LIB"
+          done
+          # DirtyFrag's renamed-ksud scan: PIE + "late-load" in the first 8 MiB.
+          python3 - "$APK" "$KSUD_LIB" <<'PY'
+          import struct, sys, zipfile
+          apk, lib = sys.argv[1], sys.argv[2]
+          data = zipfile.ZipFile(apk).read(f"lib/arm64-v8a/{lib}")
+          assert data[:4] == b"\x7fELF" and len(data) >= 300_000, len(data)
+          phoff = struct.unpack_from("<Q", data, 32)[0]
+          phentsize, phnum = struct.unpack_from("<HH", data, 54)
+          types = [struct.unpack_from("<I", data, phoff + i * phentsize)[0]
+                   for i in range(phnum)]
+          assert 3 in types, "no PT_INTERP, DirtyFrag would not see a PIE"
+          assert b"late-load" in data[:8 * 1024 * 1024], "no late-load string"
+          print(f"ksud entry ok: {len(data)} bytes, PIE, late-load present")
+          PY
+          echo "expected cert sha256: $EXPECTED_HASH"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Manager-custom
+          path: dist/*.apk
+      - name: Publish release
+        if: inputs.create_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          gh release create "${{ inputs.release_tag }}" dist/*.apk \
+            --title "${{ inputs.release_tag }}" \
+            --notes "Custom build: package $PACKAGE_NAME, ksud lib $KSUD_LIB" \
+          || gh release upload "${{ inputs.release_tag }}" dist/*.apk --clobber
